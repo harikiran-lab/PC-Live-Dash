@@ -8,8 +8,10 @@
  *   - Medium (5s):  Processes, disk usage, disk I/O, GPU, CPU temp & speed
  *   - Slow   (15s): Battery, uptime, services
  *
- * Collection only runs while at least one client is connected. Static
- * system info (CPU model, OS, etc.) is sent once when a client connects.
+ * Those tiers only run while at least one client is connected. A much
+ * lighter background sampler always runs: it records the history charts and
+ * checks the alert thresholds. Static system info (CPU model, OS, etc.) is
+ * sent once when a client connects.
  */
 
 const express = require('express');
@@ -29,8 +31,11 @@ const {
   isLoopbackHost,
   isLoopbackAddress,
   isLocalHostHeader,
+  validateAlerts,
 } = require('./lib/settings');
 const { dataDir, externalScriptPath } = require('./lib/paths');
+const { RANGES, createHistory } = require('./lib/history');
+const { createAlertMonitor } = require('./lib/alerts');
 const { version } = require('./package.json');
 
 // ─── Configuration ──────────────────────────────────────────────────────────────
@@ -45,6 +50,15 @@ const SLOW_INTERVAL_MS = 15000;
 // Upper bound for nvidia-smi and PowerShell calls so a hung child process
 // cannot stall a collection tier.
 const EXEC_TIMEOUT_MS = 8000;
+// Background sampling for history and alerts. CPU and memory are read every
+// sample because they cost nothing. The readings that need an external
+// command are refreshed once a minute while no dashboard is open.
+const HISTORY_INTERVAL_MS = 10_000;
+const BACKGROUND_SWEEP_MS = 60_000;
+const HISTORY_SAVE_MS = 5 * 60_000;
+// A reading older than this is left out of history and alerts.
+const READING_MAX_AGE_MS = 90_000;
+const HISTORY_POINTS = 240;
 
 // ─── Express & HTTP Setup ───────────────────────────────────────────────────────
 
@@ -159,6 +173,7 @@ function describeSettings() {
     hostLocked: resolveHost(process.env.HOST, settings).locked,
     portLocked: resolvePort(process.env.PORT, settings).locked,
     lanUrls: lanAccess ? getLanUrls() : [],
+    alerts: settings.alerts,
   };
 }
 
@@ -200,6 +215,11 @@ app.put('/api/settings', requireLocal, express.json({ limit: '1kb' }), (req, res
     }
     change.port = body.port;
   }
+  if (body.alerts !== undefined) {
+    const problem = validateAlerts(body.alerts);
+    if (problem) return res.status(400).json({ error: problem });
+    change.alerts = body.alerts;
+  }
   if (Object.keys(change).length === 0) {
     return res.status(400).json({ error: 'Nothing to change.' });
   }
@@ -229,10 +249,35 @@ app.put('/api/settings', requireLocal, express.json({ limit: '1kb' }), (req, res
     port: target.port,
     lanUrls: lanAccess ? getLanUrls().map((url) => url.replace(/:\d+$/, `:${target.port}`)) : [],
   });
+  if (change.alerts) broadcast(configMessage());
   if (willSwitch) {
     // Switch after the response has gone out, since rebinding drops connections.
     res.on('finish', () => setImmediate(() => rebind(target, previousSettings)));
   }
+});
+
+// ─── History and alerts API ─────────────────────────────────────────────────────
+
+// History holds the same readings the dashboard shows, so it is served to
+// every device that can open the dashboard.
+app.get('/api/history', (req, res) => {
+  const range = typeof req.query.range === 'string' && RANGES[req.query.range] ? req.query.range : '1h';
+  res.set('Cache-Control', 'no-store');
+  res.json({ range, ...history.query(RANGES[range], HISTORY_POINTS) });
+});
+
+// Polled by the tray app, which shows new alerts as Windows notifications.
+app.get('/api/alerts', requireLocal, (req, res) => {
+  const since = Number(req.query.since);
+  const { enabled, notify } = settingsStore.get().alerts;
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    enabled,
+    notify,
+    latestId: alertMonitor.latestId(),
+    active: alertMonitor.active(),
+    events: Number.isFinite(since) ? alertMonitor.eventsSince(since) : [],
+  });
 });
 
 // ─── WebSocket Setup ────────────────────────────────────────────────────────────
@@ -246,10 +291,34 @@ const wss = new WebSocket.Server({
 // ─── State ──────────────────────────────────────────────────────────────────────
 
 let staticData = null;
-let latestCpuLoad = 0;
 let shuttingDown = false;
 const missingCommands = new Set();
 const cpuLoadSampler = createCpuLoadSampler();
+// The background sampler keeps its own CPU sampler so that its 10 second
+// averages are not disturbed by the fast tier's 2 second ones.
+const historyCpuSampler = createCpuLoadSampler();
+const history = createHistory({ filePath: path.join(dataDir, 'history.json') });
+const alertMonitor = createAlertMonitor();
+// Newest value of each reading used by history and alerts: name -> { value, time }.
+const readings = new Map();
+
+function setReading(name, value) {
+  if (value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) {
+    readings.delete(name);
+  } else {
+    readings.set(name, { value, time: Date.now() });
+  }
+}
+
+function freshReading(name) {
+  const reading = readings.get(name);
+  return reading && Date.now() - reading.time <= READING_MAX_AGE_MS ? reading.value : null;
+}
+
+/** Alert settings and active alerts, sent to dashboards when either changes. */
+function configMessage() {
+  return { type: 'config', data: { alerts: settingsStore.get().alerts, activeAlerts: alertMonitor.active() } };
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -398,13 +467,61 @@ async function getWindowsGpuStats() {
  */
 async function collectFastData() {
   const currentLoad = cpuLoadSampler.sample();
-  latestCpuLoad = currentLoad.currentLoad;
   const [mem, networkStats] = await Promise.all([
     safeCall(() => si.mem()),
     safeCall(() => si.networkStats()),
   ]);
 
+  recordNetworkReadings(networkStats);
   return { currentLoad, mem, networkStats };
+}
+
+/** Total download and upload rate across all interfaces, in bytes per second. */
+function recordNetworkReadings(networkStats) {
+  if (!Array.isArray(networkStats) || networkStats.length === 0) return;
+  let rx = 0;
+  let tx = 0;
+  let seen = false;
+  for (const iface of networkStats) {
+    if (typeof iface.rx_sec === 'number' && iface.rx_sec >= 0) {
+      rx += iface.rx_sec;
+      seen = true;
+    }
+    if (typeof iface.tx_sec === 'number' && iface.tx_sec >= 0) {
+      tx += iface.tx_sec;
+      seen = true;
+    }
+  }
+  if (!seen) return;
+  setReading('rx', rx);
+  setReading('tx', tx);
+}
+
+/** Highest of the values that are real readings, or null when there are none. */
+function highest(values) {
+  const real = values.filter((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  return real.length > 0 ? Math.max(...real) : null;
+}
+
+function recordGpuReadings(controllers) {
+  if (!Array.isArray(controllers)) return;
+  setReading('gpu', highest(controllers.map((gpu) => gpu.utilizationGpu)));
+  setReading('gpuTemp', highest(controllers.map((gpu) => gpu.temperatureGpu)));
+}
+
+function recordCpuTemperature(cpuTemperature) {
+  const main = cpuTemperature ? cpuTemperature.main : null;
+  setReading('cpuTemp', typeof main === 'number' && main > 0 ? main : null);
+}
+
+function recordDiskReadings(fsSize) {
+  if (!Array.isArray(fsSize)) return;
+  setReading(
+    'disks',
+    fsSize
+      .filter((disk) => disk.size > 0 && typeof disk.use === 'number' && disk.mount)
+      .map((disk) => ({ mount: disk.mount, use: disk.use }))
+  );
 }
 
 /**
@@ -453,16 +570,8 @@ async function collectMediumData() {
             gpu.temperatureGpu = match.temperatureGpu !== null ? match.temperatureGpu : gpu.temperatureGpu;
             gpu.fanSpeed = match.fanSpeed !== null ? match.fanSpeed : gpu.fanSpeed;
             
-            if (match.powerDraw !== null && match.powerDraw !== undefined) {
-              gpu.powerDraw = match.powerDraw;
-            } else {
-              // nvidia-smi gave no reading: estimate from utilization and flag it.
-              gpu.powerDrawEstimated = true;
-              const util = gpu.utilizationGpu || 0;
-              const is4060 = gpu.model && gpu.model.includes('4060');
-              const baseTdp = is4060 ? 115 : 150;
-              gpu.powerDraw = Math.round(7 + (util / 100) * (baseTdp - 7));
-            }
+            // No estimate when nvidia-smi gives no power reading: the card shows N/A.
+            gpu.powerDraw = match.powerDraw !== undefined ? match.powerDraw : null;
           }
         });
       } else {
@@ -488,13 +597,16 @@ async function collectMediumData() {
     }
   }
 
-  // Windows often exposes no CPU temperature sensor. Fall back to a rough
-  // estimate from CPU load, flagged so the UI can label it as an estimate.
-  let finalCpuTemperature = cpuTemperature;
-  if (!finalCpuTemperature || finalCpuTemperature.main === null || finalCpuTemperature.main === -1) {
-    const mainTemp = Math.round(38 + (latestCpuLoad || 5) * 0.4);
-    finalCpuTemperature = { main: mainTemp, cores: [], max: null, estimated: true };
-  }
+  // Windows often exposes no CPU temperature sensor, usually because reading
+  // it needs administrator rights. The dashboard then shows N/A: a number
+  // worked out from CPU load would look like a measurement without being one.
+  const hasCpuTemperature =
+    cpuTemperature && typeof cpuTemperature.main === 'number' && cpuTemperature.main > 0;
+  const finalCpuTemperature = hasCpuTemperature ? cpuTemperature : { main: null, cores: [], max: null };
+
+  recordGpuReadings(graphics && graphics.controllers);
+  recordCpuTemperature(finalCpuTemperature);
+  recordDiskReadings(fsSize);
 
   // Disk throughput, normalised to bytes per second plus total IOPS.
   let disksIO = null;
@@ -567,6 +679,114 @@ async function collectSlowData() {
   return { battery, time, services: slimServices };
 }
 
+// ─── Background sampling: history and alerts ────────────────────────────────────
+
+/** Memory in use as a percentage, matching what the dashboard's gauge shows. */
+async function memoryPercent() {
+  if (process.platform === 'win32') {
+    const total = os.totalmem();
+    return total > 0 ? ((total - os.freemem()) / total) * 100 : null;
+  }
+  const mem = await safeCall(() => si.mem());
+  return mem && mem.total > 0 ? (mem.active / mem.total) * 100 : null;
+}
+
+/**
+ * Refresh the readings that need an external command. Only used while no
+ * dashboard is open: otherwise the fast and medium tiers keep them current.
+ */
+async function backgroundSweep() {
+  const isWindows = process.platform === 'win32';
+  const [networkStats, fsSize, cpuTemperature] = await Promise.all([
+    safeCall(() => si.networkStats()),
+    safeCall(() => si.fsSize()),
+    safeCall(() => si.cpuTemperature()),
+  ]);
+  recordNetworkReadings(networkStats);
+  recordDiskReadings(fsSize);
+  recordCpuTemperature(cpuTemperature);
+
+  if (isWindows) {
+    const nvidia = await getNvidiaGpuStats();
+    if (nvidia && nvidia.length > 0) {
+      recordGpuReadings(nvidia);
+    } else {
+      const winGpu = await getWindowsGpuStats();
+      setReading('gpu', winGpu && typeof winGpu.utilizationGpu === 'number' ? winGpu.utilizationGpu : null);
+      setReading('gpuTemp', null);
+    }
+  } else {
+    const graphics = await safeCall(() => si.graphics());
+    recordGpuReadings(graphics && graphics.controllers);
+  }
+}
+
+let lastSweep = 0;
+let sweeping = false;
+let sampling = false;
+
+async function sampleHistory() {
+  if (shuttingDown || sampling) return;
+  sampling = true;
+  try {
+    const now = Date.now();
+    if (wss.clients.size === 0 && !sweeping && now - lastSweep >= BACKGROUND_SWEEP_MS) {
+      // Not awaited: a slow command must not delay the CPU and memory sample.
+      sweeping = true;
+      lastSweep = now;
+      backgroundSweep()
+        .catch((err) => console.error('[history] Background sweep failed:', err.message))
+        .finally(() => {
+          sweeping = false;
+        });
+    }
+
+    const cpu = historyCpuSampler.sample().currentLoad;
+    const ram = await memoryPercent();
+    history.add({
+      cpu,
+      ram,
+      gpu: freshReading('gpu'),
+      cpuTemp: freshReading('cpuTemp'),
+      gpuTemp: freshReading('gpuTemp'),
+      rx: freshReading('rx'),
+      tx: freshReading('tx'),
+    });
+
+    const checks = [
+      { rule: 'cpu', value: cpu },
+      { rule: 'ram', value: ram },
+      { rule: 'gpuTemp', value: freshReading('gpuTemp') },
+      ...(freshReading('disks') || []).map((disk) => ({
+        rule: 'disk',
+        key: `disk:${disk.mount}`,
+        name: disk.mount,
+        value: disk.use,
+      })),
+    ];
+    const events = alertMonitor.evaluate(checks, settingsStore.get().alerts);
+    events.forEach((event) => {
+      console.log(`[alert] ${event.message}`);
+      broadcast({ type: 'alert', data: event });
+    });
+    if (events.length > 0) broadcast(configMessage());
+  } catch (err) {
+    console.error('[history] Sample failed:', err.message);
+  } finally {
+    sampling = false;
+  }
+}
+
+let historyTimer = null;
+let historySaveTimer = null;
+
+function startBackgroundSampling() {
+  const restored = history.load();
+  if (restored > 0) console.log(`[history] Restored ${restored} saved samples.`);
+  historyTimer = setInterval(sampleHistory, HISTORY_INTERVAL_MS);
+  historySaveTimer = setInterval(() => history.save(), HISTORY_SAVE_MS);
+}
+
 // ─── Collection Tiers ───────────────────────────────────────────────────────────
 
 /**
@@ -634,6 +854,12 @@ wss.on('connection', (ws, req) => {
     }
   }
 
+  try {
+    ws.send(JSON.stringify(configMessage()));
+  } catch (err) {
+    console.error('[ws] Error sending config:', err.message);
+  }
+
   // Show the newest readings straight away, then make sure collection is running.
   tiers.forEach((tier) => {
     const latest = tier.latest();
@@ -668,6 +894,9 @@ function shutdown(signal) {
   // Stop all collection tiers
   shuttingDown = true;
   tiers.forEach((tier) => tier.stop());
+  clearInterval(historyTimer);
+  clearInterval(historySaveTimer);
+  history.save();
 
   // Close every open WebSocket connection
   wss.clients.forEach((client) => {
@@ -719,11 +948,13 @@ async function main() {
 
     // Start the HTTP server. Collection starts when the first client connects.
     settingsStore.load();
+    startBackgroundSampling();
     listen(wantedAddress(), () => {
       console.log('[server] Collection runs while a browser is connected:');
       console.log(`  ├─ Fast   : every ${FAST_INTERVAL_MS / 1000}s  (CPU, RAM, Network)`);
       console.log(`  ├─ Medium : every ${MEDIUM_INTERVAL_MS / 1000}s  (Processes, Disks, GPU, CPU Temps & Speed)`);
       console.log(`  └─ Slow   : every ${SLOW_INTERVAL_MS / 1000}s (Battery, Uptime, Services)`);
+      console.log(`[server] History and alerts are sampled every ${HISTORY_INTERVAL_MS / 1000}s, also with no browser open.`);
       console.log('');
     });
   } catch (err) {

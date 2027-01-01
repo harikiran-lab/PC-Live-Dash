@@ -4,8 +4,8 @@
  *   node scripts/smoke-test.js [port]
  *
  * Checks that the dashboard and its assets are served, that the settings API
- * reports the expected version, and that all three metric tiers arrive over
- * WebSocket. Exits non-zero on failure.
+ * reports the expected version, that the history and alerts APIs answer, and
+ * that all three metric tiers arrive over WebSocket. Exits non-zero on failure.
  */
 
 const assert = require('node:assert/strict');
@@ -46,7 +46,7 @@ function collectTiers() {
     ws.on('message', (raw) => {
       const message = JSON.parse(raw);
       seen[message.type] = message.data;
-      if (seen.static && seen.fast && seen.medium && seen.slow) {
+      if (seen.static && seen.config && seen.fast && seen.medium && seen.slow) {
         clearTimeout(timer);
         ws.close();
         resolve(seen);
@@ -75,6 +75,20 @@ async function main() {
   assert.equal(blocked.status, 403, 'settings API should refuse requests without the tool header');
   console.log('ok  settings API refuses requests without the tool header');
 
+  assert.ok(settings.alerts && Number.isInteger(settings.alerts.cpu), 'settings should include the alert limits');
+  const alertsRes = await fetch(`${base}/api/alerts`, { headers: { 'X-PC-Live-Dash': 'smoke-test' } });
+  assert.equal(alertsRes.status, 200);
+  const alerts = await alertsRes.json();
+  assert.ok(Number.isFinite(alerts.latestId) && Array.isArray(alerts.events), 'alerts API should list events');
+  console.log(`ok  alerts API answers, alerts ${alerts.enabled ? 'on' : 'off'}`);
+
+  const historyRes = await fetch(`${base}/api/history?range=1h`);
+  assert.equal(historyRes.status, 200);
+  const history = await historyRes.json();
+  assert.ok(history.times.length > 0, 'history should have time buckets');
+  assert.equal(history.series.cpu.length, history.times.length, 'history series should match its time buckets');
+  console.log(`ok  history API returns ${history.times.length} buckets`);
+
   const tiers = await collectTiers();
   const { fast, medium, slow } = tiers;
 
@@ -101,6 +115,8 @@ async function main() {
     )
   );
   console.log('    cpu temperature:', JSON.stringify(medium.cpuTemperature));
+  assert.ok(!('estimated' in (medium.cpuTemperature || {})), 'CPU temperature should never be an estimate');
+  assert.ok(tiers.config.alerts, 'alert limits should be sent to the dashboard');
   if (process.platform === 'win32') {
     assert.ok(medium.disksIO, 'Windows disk counters should be reported');
     assert.ok(Number.isFinite(medium.disksIO.readBytesSec), 'disk read rate should be a number');

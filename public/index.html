@@ -278,6 +278,33 @@
                 </div>
             </div>
 
+            <!-- ─────── History Panel ─────── -->
+            <div class="card span-2" id="history-panel">
+                <div class="card-header">
+                    <div class="card-title">
+                        <span class="card-icon">📈</span> History
+                    </div>
+                    <div class="card-header-right history-controls">
+                        <div class="seg-group" id="history-metric-buttons">
+                            <button class="seg-btn active" data-history-metric="usage">Usage</button>
+                            <button class="seg-btn" data-history-metric="temps">Temps</button>
+                            <button class="seg-btn" data-history-metric="network">Network</button>
+                        </div>
+                        <div class="seg-group" id="history-range-buttons">
+                            <button class="seg-btn active" data-history-range="1h">1H</button>
+                            <button class="seg-btn" data-history-range="6h">6H</button>
+                            <button class="seg-btn" data-history-range="24h">24H</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="card-body">
+                    <div class="chart-container history-chart-container">
+                        <canvas id="history-chart"></canvas>
+                        <div class="history-empty text-muted" id="history-empty" hidden>No readings for this period yet</div>
+                    </div>
+                </div>
+            </div>
+
             <!-- ─────── Processes Table ─────── -->
             <div class="card span-full" id="processes-panel">
                 <div class="card-header">
@@ -386,6 +413,7 @@
                 <button class="settings-tab active" data-tab="layout">Layout</button>
                 <button class="settings-tab" data-tab="components">Components</button>
                 <button class="settings-tab" data-tab="groups">Groups</button>
+                <button class="settings-tab" data-tab="alerts" id="settings-tab-alerts" hidden>Alerts</button>
                 <button class="settings-tab" data-tab="network" id="settings-tab-network" hidden>Network</button>
             </div>
             <div class="settings-tab-content">
@@ -404,6 +432,44 @@
                         <button id="group-create-btn">+ Create</button>
                     </div>
                     <div id="group-list"></div>
+                </div>
+                <div class="settings-tab-panel" id="tab-alerts">
+                    <div class="net-setting">
+                        <label class="net-setting-toggle">
+                            <input type="checkbox" id="alert-enabled-cb">
+                            <span>Alert me when a limit is passed</span>
+                        </label>
+                        <div class="net-setting-note">CPU, memory and GPU temperature must stay over the limit for 30 seconds. Limits are checked even when no dashboard is open.</div>
+                    </div>
+                    <div class="net-setting">
+                        <label class="net-setting-toggle">
+                            <input type="checkbox" id="alert-notify-cb">
+                            <span>Show Windows notifications</span>
+                        </label>
+                        <div class="net-setting-note">Shown by the tray app. Alerts always appear in the dashboard.</div>
+                    </div>
+                    <div class="net-setting alert-limits">
+                        <label class="alert-limit" for="alert-cpu-input">
+                            <span>CPU usage</span>
+                            <span class="alert-limit-field"><input type="number" id="alert-cpu-input" min="10" max="100" step="1"> %</span>
+                        </label>
+                        <label class="alert-limit" for="alert-ram-input">
+                            <span>Memory usage</span>
+                            <span class="alert-limit-field"><input type="number" id="alert-ram-input" min="10" max="100" step="1"> %</span>
+                        </label>
+                        <label class="alert-limit" for="alert-gpuTemp-input">
+                            <span>GPU temperature</span>
+                            <span class="alert-limit-field"><input type="number" id="alert-gpuTemp-input" min="40" max="120" step="1"> °C</span>
+                        </label>
+                        <label class="alert-limit" for="alert-disk-input">
+                            <span>Disk space used</span>
+                            <span class="alert-limit-field"><input type="number" id="alert-disk-input" min="10" max="100" step="1"> %</span>
+                        </label>
+                    </div>
+                    <div class="group-create-row">
+                        <button id="alert-save-btn">Save limits</button>
+                    </div>
+                    <div class="net-setting-note" id="alert-status"></div>
                 </div>
                 <div class="settings-tab-panel" id="tab-network">
                     <div class="net-setting">
@@ -433,6 +499,9 @@
             </div>
         </div>
     </div><!-- /dashboard -->
+
+    <!-- Alert messages -->
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
     <!-- Scripts -->
     <script src="particles.js"></script>

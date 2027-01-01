@@ -11,6 +11,8 @@ node_modules/
 # Saved app settings (LAN access)
 config.json
 config.json.tmp
+history.json
+history.json.tmp
 
 # Build output
 dist/

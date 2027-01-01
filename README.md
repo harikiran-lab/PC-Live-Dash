@@ -13,6 +13,8 @@ It is built for Windows first (GPU and disk I/O use Windows-specific fallbacks, 
 - **Network**: interfaces and live upload and download rates
 - **Processes and services**: sortable, searchable tables, plus a "running apps" list
 - **Battery and uptime**
+- **History**: CPU, memory, GPU, temperature and network charts for the last 1, 6 or 24 hours
+- **Alerts**: a message in the dashboard, and a Windows notification, when a limit you set is passed
 
 The layout is customisable from the settings sidebar: cards can be dragged, resized, hidden, grouped and locked. Layout preferences are saved in the browser's `localStorage`.
 
@@ -151,14 +153,37 @@ Common issues:
 - **Tray icon does not appear**: check the hidden icons arrow in the taskbar. The tray app needs Windows PowerShell, which ships with Windows.
 - **Service install does nothing**: make sure the terminal is running as Administrator. If it reports that `node-windows` is missing, run `npm install` again.
 
+## History
+
+The server keeps 24 hours of readings: CPU, memory, GPU usage, CPU and GPU temperature, and network speed. The **History** card shows them, with buttons for the last 1, 6 or 24 hours and for usage, temperatures or network. Because the server keeps the readings, the charts survive a page reload and are the same on every device.
+
+History is recorded even when no dashboard is open. CPU and memory are sampled every 10 seconds. While no dashboard is open, the other readings are refreshed once a minute to keep the server's own load low. A reading that was not available, such as a temperature the system does not report, shows as a gap in the line.
+
+The readings are saved to `history.json` in the app's folder every five minutes and when the server stops, so they also survive a restart.
+
+## Alerts
+
+Open the dashboard on the PC it monitors, click the settings button and open the **Alerts** tab. Like the Network tab, it only appears on that PC.
+
+| Limit | Default | When it alerts |
+| --- | --- | --- |
+| CPU usage | 90% | Over the limit for 30 seconds |
+| Memory usage | 85% | Over the limit for 30 seconds |
+| GPU temperature | 85 °C | Over the limit for 30 seconds |
+| Disk space used | 95% | As soon as a volume passes the limit |
+
+An alert is shown once, as a message in every open dashboard, and again when the reading is back under the limit. With **Show Windows notifications** on, the tray app also shows it as a Windows notification, so the dashboard does not need to be open. The limits are checked all the time, with the same sampling as the history.
+
+The same limits set when the CPU, memory and storage cards change colour. The limits are saved in `config.json` under `alerts`.
+
 ## How accurate are the numbers
 
-Most values are read directly from the system. A few are estimates, used when the hardware does not report a value. The dashboard marks these with "≈" or "est.":
+Every value shown is a reading from the system. When the hardware or Windows does not report a value, the dashboard shows "N/A" or leaves the item out instead of estimating it:
 
-- **CPU temperature** is estimated from CPU load when Windows does not expose a sensor reading, which is common without administrator rights.
-- **CPU fan speed** is always an estimate derived from CPU temperature.
-- **GPU fan RPM** is estimated from the fan percentage. The percentage itself is a real reading.
-- **GPU power draw** is estimated from utilisation when `nvidia-smi` does not report it.
+- **CPU temperature** shows "N/A" when Windows does not expose a sensor reading, which is common without administrator rights.
+- **CPU fan speed** is not shown, because nothing reports it.
+- **GPU fan speed** is shown as the percentage the card reports. No RPM is shown.
+- **GPU power draw** shows "N/A" when `nvidia-smi` does not report it.
 
 ## How it works
 
@@ -170,7 +195,7 @@ Most values are read directly from the system. A few are estimates, used when th
 | Medium | 5 s | Processes, disk usage and I/O, GPU, CPU temperature and speed |
 | Slow | 15 s | Battery, uptime, services |
 
-Static details such as the CPU model, OS and network interfaces are sent once when a browser connects. Collection pauses when no browser is connected, so an idle service uses almost no CPU. Messages carry only the fields the dashboard shows, and a background browser tab skips rebuilding its tables until you return to it.
+Static details such as the CPU model, OS and network interfaces are sent once when a browser connects. The three tiers pause when no browser is connected. Only the light sampling for history and alerts carries on, so an idle service uses very little CPU. Messages carry only the fields the dashboard shows, and a background browser tab skips rebuilding its tables until you return to it.
 
 Chart.js is served from the installed npm package, so the dashboard works without internet. Only the fonts load from Google Fonts, and the page falls back to system fonts when offline.
 
@@ -184,8 +209,11 @@ installer/             Inno Setup script for the Windows installer
 assets/icon.ico        App icon
 tray.cmd               Double-click launcher for the tray app
 config.json            Saved settings, created on first change (not committed)
+history.json           Saved history, created while running (not committed)
 lib/cpu-load.js        CPU load sampling
 lib/settings.js        Saved settings and listening address rules
+lib/history.js         24 hours of readings for the History card
+lib/alerts.js          Alert limits and when they are raised and cleared
 lib/paths.js           File locations for source and packaged runs
 scripts/smoke-test.js  End-to-end check of a running server
 scripts/build-launcher.ps1   Builds the launcher
