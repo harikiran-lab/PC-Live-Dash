@@ -1,6 +1,6 @@
 {
   "name": "pc-live-dash",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Futuristic real-time PC hardware monitoring dashboard",
   "main": "server.js",
   "scripts": {
