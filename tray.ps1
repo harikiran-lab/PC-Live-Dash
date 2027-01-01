@@ -478,6 +478,39 @@ $signalTimer.add_Tick({
     if ($script:SettingsEvent.WaitOne(0)) { Show-SettingsWindow }
 })
 
+# --- Alerts -------------------------------------------------------------------
+
+# The server checks the alert limits. The tray app asks it for new alerts and
+# shows them as Windows notifications.
+$script:LastAlertId = $null
+
+function Show-NewAlerts {
+    try {
+        if ($null -eq $script:LastAlertId) {
+            # First contact: note where the list stands, without replaying old alerts.
+            $state = Invoke-RestMethod -Uri "http://127.0.0.1:$($script:Port)/api/alerts" `
+                -Headers $script:Headers -TimeoutSec 3
+            $script:LastAlertId = [long]$state.latestId
+            return
+        }
+        $state = Invoke-RestMethod -Uri "http://127.0.0.1:$($script:Port)/api/alerts?since=$($script:LastAlertId)" `
+            -Headers $script:Headers -TimeoutSec 3
+        $script:LastAlertId = [long]$state.latestId
+        if (-not ($state.enabled -and $state.notify)) { return }
+        $raised = @($state.events | Where-Object { $_.type -eq 'raised' })
+        if ($raised.Count -eq 0) { return }
+        $text = (@($raised | Select-Object -Last 3 | ForEach-Object { $_.message })) -join "`n"
+        Show-Tip $text 'Warning'
+    } catch {
+        # The server is stopped or restarting: start again from its current list.
+        $script:LastAlertId = $null
+    }
+}
+
+$alertTimer = New-Object System.Windows.Forms.Timer
+$alertTimer.Interval = 15000
+$alertTimer.add_Tick({ Show-NewAlerts })
+
 # --- Start --------------------------------------------------------------------
 
 $script:LogPath = Join-Path $env:TEMP 'pc-live-dash-tray.log'
@@ -493,12 +526,14 @@ try {
     if ($Settings) { Show-SettingsWindow }
 
     $signalTimer.Start()
+    $alertTimer.Start()
     [System.Windows.Forms.Application]::Run()
 } catch {
     "$(Get-Date -Format s) $($_ | Out-String)`n$($_.ScriptStackTrace)" | Add-Content -Path $script:LogPath
     throw
 } finally {
     $signalTimer.Stop()
+    $alertTimer.Stop()
     $notifyIcon.Visible = $false
     $notifyIcon.Dispose()
     if ($script:ServerProcess -and -not $script:ServerProcess.HasExited) {

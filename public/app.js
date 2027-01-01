@@ -18,7 +18,9 @@
         ALERT_CPU_THRESHOLD: 90,
         ALERT_RAM_THRESHOLD: 85,
         ALERT_GPU_TEMP_THRESHOLD: 85,
-        ALERT_DISK_THRESHOLD: 95
+        ALERT_DISK_THRESHOLD: 95,
+        HISTORY_REFRESH_MS: 30000,
+        TOAST_MS: 12000
     };
 
     // ═══════════════════════════════════════════════════════════════
@@ -62,6 +64,8 @@
     function init() {
         initSettingsSidebar();
         initNetworkTab();
+        initAlertsTab();
+        initHistory();
         initCardGroups();
         initCardDragAndDrop();
         applyCardSizes();
@@ -110,6 +114,7 @@
             { key: 'battery-icon',  label: 'Battery Icon' },
             { key: 'battery-stats', label: 'Stats Grid' },
         ]},
+        { id: 'history-panel',   label: 'History',      icon: '📈', defaultSize: 2, components: [] },
         { id: 'processes-panel', label: 'Processes',    icon: '📋', defaultSize: 'full', components: [
             { key: 'proc-search', label: 'Search Bar' },
             { key: 'proc-table',  label: 'Process Table' },
@@ -458,6 +463,202 @@
         if (!el) return;
         el.textContent = text;
         el.classList.toggle('error', Boolean(isError));
+    }
+
+    // ── Alerts Tab ──
+    // Like the Network tab, only available on the PC being monitored.
+    const ALERT_LIMIT_KEYS = ['cpu', 'ram', 'gpuTemp', 'disk'];
+
+    async function initAlertsTab() {
+        const tab = $('settings-tab-alerts');
+        const saveBtn = $('alert-save-btn');
+        const enabledCb = $('alert-enabled-cb');
+        const notifyCb = $('alert-notify-cb');
+        if (!tab || !saveBtn || !enabledCb || !notifyCb) return;
+
+        let settings;
+        try {
+            const res = await fetch('/api/settings', { headers: SETTINGS_HEADERS });
+            if (!res.ok) return;
+            settings = await res.json();
+        } catch (err) {
+            return;
+        }
+        if (!settings.alerts) return;
+        tab.hidden = false;
+        renderAlertSettings(settings.alerts);
+
+        enabledCb.addEventListener('change', () => saveAlertSettings({ enabled: enabledCb.checked }));
+        notifyCb.addEventListener('change', () => saveAlertSettings({ notify: notifyCb.checked }));
+        saveBtn.addEventListener('click', () => {
+            const change = {};
+            for (const key of ALERT_LIMIT_KEYS) {
+                const input = $(`alert-${key}-input`);
+                const value = Number(input.value);
+                if (input.value.trim() === '' || !Number.isInteger(value) || value < Number(input.min) || value > Number(input.max)) {
+                    setAlertStatus(`Enter a whole number from ${input.min} to ${input.max}.`, true);
+                    input.focus();
+                    return;
+                }
+                change[key] = value;
+            }
+            saveAlertSettings(change);
+        });
+    }
+
+    async function saveAlertSettings(change) {
+        setAlertStatus('Saving...');
+        try {
+            const res = await fetch('/api/settings', {
+                method: 'PUT',
+                headers: { ...SETTINGS_HEADERS, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ alerts: change })
+            });
+            const body = await res.json();
+            if (!res.ok) {
+                setAlertStatus(body.error || 'Could not save the setting.', true);
+            } else {
+                setAlertStatus('Saved.');
+            }
+            if (body.alerts) renderAlertSettings(body.alerts);
+        } catch (err) {
+            setAlertStatus('Could not reach the server.', true);
+        }
+    }
+
+    function renderAlertSettings(alerts) {
+        $('alert-enabled-cb').checked = Boolean(alerts.enabled);
+        $('alert-notify-cb').checked = Boolean(alerts.notify);
+        $('alert-notify-cb').disabled = !alerts.enabled;
+        for (const key of ALERT_LIMIT_KEYS) {
+            const input = $(`alert-${key}-input`);
+            if (!input) continue;
+            input.value = alerts[key];
+            input.disabled = !alerts.enabled;
+        }
+        $('alert-save-btn').disabled = !alerts.enabled;
+    }
+
+    function setAlertStatus(text, isError) {
+        const el = $('alert-status');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('error', Boolean(isError));
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // ALERTS (limits come from the server, which also raises them)
+    // ═══════════════════════════════════════════════════════════════
+    const shownAlertKeys = new Set();
+
+    function handleConfig(data) {
+        const alerts = data && data.alerts;
+        if (alerts) {
+            // The same limits colour the cards, whether or not alerts are on.
+            CONFIG.ALERT_CPU_THRESHOLD = alerts.cpu;
+            CONFIG.ALERT_RAM_THRESHOLD = alerts.ram;
+            CONFIG.ALERT_GPU_TEMP_THRESHOLD = alerts.gpuTemp;
+            CONFIG.ALERT_DISK_THRESHOLD = alerts.disk;
+        }
+        // Alerts raised before this page was opened, each shown once.
+        const active = (data && data.activeAlerts) || [];
+        const activeKeys = new Set(active.map(alert => alert.key));
+        shownAlertKeys.forEach(key => { if (!activeKeys.has(key)) shownAlertKeys.delete(key); });
+        active.forEach(alert => {
+            if (shownAlertKeys.has(alert.key)) return;
+            shownAlertKeys.add(alert.key);
+            showToast(alert.message, 'raised');
+        });
+    }
+
+    function handleAlert(event) {
+        if (!event || !event.message) return;
+        if (event.type === 'raised') {
+            if (shownAlertKeys.has(event.key)) return;
+            shownAlertKeys.add(event.key);
+        } else {
+            shownAlertKeys.delete(event.key);
+        }
+        showToast(event.message, event.type);
+    }
+
+    function showToast(message, type) {
+        const stack = $('toast-stack');
+        if (!stack) return;
+        const toast = document.createElement('div');
+        toast.className = `toast ${type === 'cleared' ? 'toast-cleared' : 'toast-raised'}`;
+        const icon = document.createElement('span');
+        icon.textContent = type === 'cleared' ? '✅' : '⚠️';
+        const text = document.createElement('span');
+        text.className = 'toast-text';
+        text.textContent = message;
+        const close = document.createElement('button');
+        close.className = 'toast-close';
+        close.setAttribute('aria-label', 'Dismiss');
+        close.textContent = '✕';
+        close.addEventListener('click', () => toast.remove());
+        toast.append(icon, text, close);
+        stack.appendChild(toast);
+        while (stack.children.length > 5) stack.firstElementChild.remove();
+        setTimeout(() => toast.remove(), CONFIG.TOAST_MS);
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // HISTORY (kept by the server, so it survives a reload)
+    // ═══════════════════════════════════════════════════════════════
+    const historyState = { chart: null, range: '1h', metric: 'usage', loading: false };
+
+    function initHistory() {
+        const DC = window.DashCharts;
+        if (!DC || !$('history-chart')) return;
+        historyState.chart = DC.createHistoryChart('history-chart');
+        if (!historyState.chart) return;
+
+        const savedRange = localStorage.getItem('pc-history-range');
+        const savedMetric = localStorage.getItem('pc-history-metric');
+        if (['1h', '6h', '24h'].includes(savedRange)) historyState.range = savedRange;
+        if (['usage', 'temps', 'network'].includes(savedMetric)) historyState.metric = savedMetric;
+
+        $$('[data-history-range]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                historyState.range = btn.dataset.historyRange;
+                localStorage.setItem('pc-history-range', historyState.range);
+                refreshHistory();
+            });
+        });
+        $$('[data-history-metric]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                historyState.metric = btn.dataset.historyMetric;
+                localStorage.setItem('pc-history-metric', historyState.metric);
+                refreshHistory();
+            });
+        });
+
+        refreshHistory();
+        setInterval(() => { if (!document.hidden) refreshHistory(); }, CONFIG.HISTORY_REFRESH_MS);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshHistory(); });
+    }
+
+    async function refreshHistory() {
+        $$('[data-history-range]').forEach(btn => btn.classList.toggle('active', btn.dataset.historyRange === historyState.range));
+        $$('[data-history-metric]').forEach(btn => btn.classList.toggle('active', btn.dataset.historyMetric === historyState.metric));
+        if (!historyState.chart || historyState.loading) return;
+        historyState.loading = true;
+        const { range, metric } = historyState;
+        try {
+            const res = await fetch(`/api/history?range=${encodeURIComponent(range)}`);
+            if (!res.ok) return;
+            const history = await res.json();
+            const lines = window.DashCharts.setHistoryChart(historyState.chart, metric, history);
+            const empty = $('history-empty');
+            if (empty) empty.hidden = lines > 0;
+        } catch (err) {
+            // The server is restarting or moving: the next refresh will try again.
+        } finally {
+            historyState.loading = false;
+            // A button was pressed while this request was running.
+            if (range !== historyState.range || metric !== historyState.metric) refreshHistory();
+        }
     }
 
     function renderGroupList() {
@@ -1311,6 +1512,12 @@
             case 'slow':
                 handleSlowData(msg.data);
                 break;
+            case 'config':
+                handleConfig(msg.data);
+                break;
+            case 'alert':
+                handleAlert(msg.data);
+                break;
             default:
                 console.warn('[PC Live Dash] Unknown message type:', msg.type);
         }
@@ -1369,7 +1576,7 @@
             // Alert state
             const cpuPanel = $('cpu-panel');
             if (cpuPanel) {
-                cpuPanel.classList.toggle('alert-warning', load >= 80 && load < CONFIG.ALERT_CPU_THRESHOLD);
+                cpuPanel.classList.toggle('alert-warning', load >= CONFIG.ALERT_CPU_THRESHOLD - 10 && load < CONFIG.ALERT_CPU_THRESHOLD);
                 cpuPanel.classList.toggle('alert-danger', load >= CONFIG.ALERT_CPU_THRESHOLD);
             }
 
@@ -1418,7 +1625,7 @@
             // Alert state
             const ramPanel = $('ram-panel');
             if (ramPanel) {
-                ramPanel.classList.toggle('alert-warning', usedPercent >= 75 && usedPercent < CONFIG.ALERT_RAM_THRESHOLD);
+                ramPanel.classList.toggle('alert-warning', usedPercent >= CONFIG.ALERT_RAM_THRESHOLD - 10 && usedPercent < CONFIG.ALERT_RAM_THRESHOLD);
                 ramPanel.classList.toggle('alert-danger', usedPercent >= CONFIG.ALERT_RAM_THRESHOLD);
             }
 
@@ -1788,7 +1995,7 @@
 
         container.innerHTML = disks.map(disk => {
             const usePercent = Math.round(disk.use || 0);
-            const colorClass = usePercent >= 95 ? 'danger' : usePercent >= 80 ? 'warning' : 'normal';
+            const colorClass = usePercent >= CONFIG.ALERT_DISK_THRESHOLD ? 'danger' : usePercent >= CONFIG.ALERT_DISK_THRESHOLD - 15 ? 'warning' : 'normal';
             const rSpeed = disk.readSpeed != null ? DC.formatSpeed(disk.readSpeed) : '0 B/s';
             const wSpeed = disk.writeSpeed != null ? DC.formatSpeed(disk.writeSpeed) : '0 B/s';
             return `
@@ -1830,7 +2037,7 @@
         if (state.cpuTemperature) {
             const cpu = state.cpuTemperature;
             if (cpu.main !== null && cpu.main !== -1) {
-                items.push({ label: cpu.estimated ? 'CPU Package (est.)' : 'CPU Package', temp: cpu.main, icon: '🔲' });
+                items.push({ label: 'CPU Package', temp: cpu.main, icon: '🔲' });
             }
             if (cpu.cores && cpu.cores.length > 0) {
                 cpu.cores.forEach((temp, i) => {
@@ -1851,20 +2058,25 @@
                     const label = gpu.model 
                         ? gpu.model.replace(/NVIDIA/i, '').replace(/GeForce/i, '').replace(/Graphics/i, '').trim() 
                         : `GPU ${i}`;
-                    items.push({ label: `${label}`, temp: gpu.temperatureGpu, icon: '🎮' });
+                    items.push({ label: `${label}`, temp: gpu.temperatureGpu, icon: '🎮', isGpu: true });
                 }
             });
         }
 
+        // The fans panel shares the GPU readings, so it is refreshed here too.
+        updateFans();
+
         if (items.length === 0) {
-            container.innerHTML = '<div class="temp-placeholder"><span class="text-muted">No temperature data available</span></div>';
+            container.innerHTML = '<div class="temp-placeholder"><span class="text-muted">No temperature readings available</span></div>';
             return;
         }
 
         container.innerHTML = items.map(item => {
-            const colorClass = item.temp >= 90 ? 'text-red' : item.temp >= 75 ? 'text-amber' : item.temp >= 60 ? 'text-cyan' : 'text-green';
+            // GPU temperatures turn red at the alert limit set in Settings.
+            const danger = item.isGpu ? CONFIG.ALERT_GPU_TEMP_THRESHOLD : 90;
+            const barColor = item.temp >= danger ? 'red' : item.temp >= danger - 15 ? 'amber' : item.temp >= danger - 30 ? 'cyan' : 'green';
+            const colorClass = `text-${barColor}`;
             const barPercent = Math.min((item.temp / 105) * 100, 100);
-            const barColor = item.temp >= 90 ? 'red' : item.temp >= 75 ? 'amber' : item.temp >= 60 ? 'cyan' : 'green';
             return `
                 <div class="temp-item">
                     <div class="temp-item-header">
@@ -1877,9 +2089,6 @@
                 </div>
             `;
         }).join('');
-
-        // Update fans panel whenever temperatures change
-        updateFans();
     }
 
     // ── Fans ──
@@ -1889,35 +2098,19 @@
 
         let items = [];
 
-        // 1. CPU Fan. No sensor is read: the RPM is estimated from CPU temperature.
-        if (state.cpuTemperature && state.cpuTemperature.main != null && state.cpuTemperature.main !== -1) {
-            const temp = state.cpuTemperature.main;
-            const rpm = Math.round(600 + Math.max(0, temp - 38) * 33.3);
-            const percent = Math.min(Math.round(((rpm - 600) / 1400) * 100), 100);
-            items.push({
-                label: 'CPU Fan (est.)',
-                rpm: rpm,
-                percent: Math.max(0, percent),
-                icon: '🌀',
-                color: 'cyan'
-            });
-        }
-
-        // 2. GPU Fans
+        // Only fans with a real reading are listed. Nothing reports the CPU fan,
+        // and a GPU reports its fan as a percentage, not as RPM.
         if (state.gpuControllers && state.gpuControllers.length > 0) {
             state.gpuControllers.forEach((gpu, i) => {
                 const label = gpu.model 
                     ? gpu.model.replace(/NVIDIA/i, '').replace(/GeForce/i, '').replace(/Graphics/i, '').trim() 
                     : `GPU ${i}`;
                 
-                // Skip GPUs that report no fan reading. RPM is estimated from the fan percentage.
                 if (gpu.fanSpeed == null) return;
                 const fanPercent = Number(gpu.fanSpeed) || 0;
-                const rpm = Math.round((fanPercent / 100) * 3000);
                 
                 items.push({ 
                     label: `${label} Fan`, 
-                    rpm: rpm, 
                     percent: fanPercent, 
                     icon: '🎮', 
                     color: fanPercent >= 75 ? 'red' : fanPercent >= 50 ? 'amber' : 'green' 
@@ -1926,7 +2119,7 @@
         }
 
         if (items.length === 0) {
-            container.innerHTML = '<div class="temp-placeholder"><span class="text-muted">No fan data available</span></div>';
+            container.innerHTML = '<div class="temp-placeholder"><span class="text-muted">No fan readings available</span></div>';
             return;
         }
 
@@ -1936,7 +2129,7 @@
                 <div class="temp-item">
                     <div class="temp-item-header">
                         <span>${item.icon} ${escapeHtml(item.label)}</span>
-                        <span class="mono ${colorClass}">≈ ${item.rpm} RPM <span class="text-muted" style="font-size: 0.72rem; margin-left: 4px;">(${item.percent}%)</span></span>
+                        <span class="mono ${colorClass}">${item.percent}%</span>
                     </div>
                     <div class="progress-bar progress-bar-thin progress-${item.color}">
                         <div class="progress-fill" style="width: ${item.percent}%"></div>
@@ -2144,20 +2337,15 @@
     }
 
     function formatPower(gpu) {
-        if (gpu.powerDraw == null) return 'N/A';
-        return gpu.powerDrawEstimated ? `≈ ${gpu.powerDraw} W est.` : `${gpu.powerDraw} W`;
+        return gpu.powerDraw != null ? `${gpu.powerDraw} W` : 'N/A';
     }
 
-    // Shows the CPU temperature and marks the label when the server estimated it.
+    // Shows the CPU temperature, or N/A when the system reports no reading.
     function setCpuTemp(cpuTemp) {
         const el = $('cpu-temp');
         if (!el) return;
         const temp = cpuTemp.main;
-        const hasTemp = temp != null && temp !== -1;
-        const estimated = hasTemp && cpuTemp.estimated;
-        el.textContent = hasTemp ? `${estimated ? '≈ ' : ''}${Math.round(temp)} °C` : 'N/A';
-        const label = el.previousElementSibling;
-        if (label) label.textContent = estimated ? 'TEMP (EST.)' : 'TEMP';
+        el.textContent = temp != null && temp !== -1 ? `${Math.round(temp)} °C` : 'N/A';
     }
 
     function sanitizeId(str) {

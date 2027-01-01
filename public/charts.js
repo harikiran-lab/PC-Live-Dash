@@ -585,6 +585,114 @@
     chart.update('none');
   }
 
+  // ─── History Chart ──────────────────────────────────────────────────────────
+
+  // What each view of the history chart plots, from the server's series.
+  const HISTORY_VIEWS = {
+    usage: {
+      unit: '%',
+      max: 100,
+      format: (v) => `${Math.round(v)}%`,
+      lines: [
+        { field: 'cpu', label: 'CPU', color: '#00f0ff' },
+        { field: 'ram', label: 'Memory', color: '#a855f7' },
+        { field: 'gpu', label: 'GPU', color: '#22c55e' },
+      ],
+    },
+    temps: {
+      unit: '°C',
+      max: undefined,
+      format: (v) => `${Math.round(v)} °C`,
+      lines: [
+        { field: 'cpuTemp', label: 'CPU', color: '#00f0ff' },
+        { field: 'gpuTemp', label: 'GPU', color: '#22c55e' },
+      ],
+    },
+    network: {
+      unit: 'B/s',
+      max: undefined,
+      format: (v) => formatSpeed(v),
+      lines: [
+        { field: 'rx', label: 'Download', color: '#00f0ff' },
+        { field: 'tx', label: 'Upload', color: '#a855f7' },
+      ],
+    },
+  };
+
+  /**
+   * Create the multi-line chart for server-side history. It starts empty:
+   * setHistoryChart() fills it.
+   */
+  function createHistoryChart(canvasId) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return null;
+
+    return new Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: { labels: [], datasets: [] },
+      options: {
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            display: true,
+            labels: { usePointStyle: true, pointStyle: 'line', boxWidth: 20, padding: 12 },
+          },
+          tooltip: { enabled: true },
+          centerText: { display: false },
+        },
+        scales: {
+          y: {
+            beginAtZero: true,
+            grid: { color: 'rgba(255,255,255,0.04)' },
+            ticks: { maxTicksLimit: 5 },
+          },
+          x: {
+            display: true,
+            grid: { color: 'rgba(255,255,255,0.04)' },
+            ticks: { maxTicksLimit: 8, maxRotation: 0, autoSkip: true, autoSkipPadding: 16 },
+          },
+        },
+      },
+    });
+  }
+
+  /**
+   * Show one view ('usage', 'temps' or 'network') of a history response.
+   * Lines with no readings at all are left out. Returns the number of lines
+   * drawn, so the caller can show a message when there is nothing to plot.
+   */
+  function setHistoryChart(chart, viewName, history) {
+    const view = HISTORY_VIEWS[viewName] || HISTORY_VIEWS.usage;
+    const lines = view.lines.filter((line) =>
+      (history.series[line.field] || []).some((value) => value !== null)
+    );
+
+    chart.data.labels = history.times.map((time) =>
+      new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    );
+    chart.data.datasets = lines.map((line) => ({
+      label: line.label,
+      data: history.series[line.field],
+      borderColor: line.color,
+      backgroundColor: line.color,
+      fill: false,
+      tension: 0.25,
+      pointRadius: 0,
+      pointHoverRadius: 3,
+      borderWidth: 2,
+      spanGaps: false,
+    }));
+    chart.options.scales.y.max = view.max;
+    chart.options.scales.y.ticks.callback = (v) => view.format(v);
+    chart.options.plugins.tooltip.callbacks = {
+      label: (context) =>
+        `${context.dataset.label}: ${context.raw === null ? 'no reading' : view.format(context.raw)}`,
+    };
+    chart.update('none');
+    return lines.length;
+  }
+
   // ─── Public API ─────────────────────────────────────────────────────────────
 
   window.DashCharts = {
@@ -597,6 +705,8 @@
     createNetworkChart,
     createGpuChart,
     createDiskChart,
+    createHistoryChart,
+    setHistoryChart,
 
     // Chart updaters
     updateCpuChart,

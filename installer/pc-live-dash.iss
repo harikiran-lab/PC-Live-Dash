@@ -67,6 +67,8 @@ Filename: "{app}\{#LauncherExe}"; Parameters: "--open"; Description: "Start {#Ap
 [UninstallDelete]
 Type: files; Name: "{app}\config.json"
 Type: files; Name: "{app}\config.json.tmp"
+Type: files; Name: "{app}\history.json"
+Type: files; Name: "{app}\history.json.tmp"
 
 [Code]
 // Stops a running tray app and server so their files can be replaced or removed.

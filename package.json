@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "tray": "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File tray.ps1",
-    "test": "node --test test/cpu-load.test.js test/parsers.test.js test/settings.test.js",
+    "test": "node --test test/cpu-load.test.js test/parsers.test.js test/settings.test.js test/history.test.js test/alerts.test.js",
     "lint": "eslint .",
     "build:exe": "pkg . --targets node22-win-x64 --output dist/pc-live-dash-server.exe"
   },
